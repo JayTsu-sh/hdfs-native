@@ -30,6 +30,8 @@ const DFS_DATA_TRANSFER_PROTECTION: &str = "dfs.data.transfer.protection";
 const DFS_CLIENT_USE_DATANODE_HOSTNAME: &str = "dfs.client.use.datanode.hostname";
 
 const HADOOP_SECURITY_AUTHENTICATION: &str = "hadoop.security.authentication";
+const NAMESPACE_ANCHOR: &str = "hdfs-native.namespace.anchor";
+const NAMESPACE_BLOCK_POOL_ID: &str = "hdfs-native.namespace.block-pool-id";
 
 #[cfg(feature = "kms")]
 pub(crate) const HADOOP_SECURITY_KEY_PROVIDER_PATH: &str = "hadoop.security.key.provider.path";
@@ -81,6 +83,45 @@ impl Configuration {
     pub(crate) fn security_enabled(&self) -> bool {
         self.get(HADOOP_SECURITY_AUTHENTICATION)
             .is_some_and(|c| c != "simple")
+    }
+
+    pub(crate) fn namespace_guard(&self) -> Result<Option<(&str, &str)>> {
+        let (anchor, pool) = match (
+            self.get(NAMESPACE_ANCHOR),
+            self.get(NAMESPACE_BLOCK_POOL_ID),
+        ) {
+            (None, None) => return Ok(None),
+            (Some(anchor), Some(pool)) => (anchor, pool),
+            _ => {
+                return Err(crate::HdfsError::NamespaceIdentity(
+                    "incomplete guard configuration",
+                ));
+            }
+        };
+        if self.get(HADOOP_SECURITY_AUTHENTICATION) != Some("kerberos") {
+            return Err(crate::HdfsError::NamespaceIdentity("Kerberos is required"));
+        }
+        let valid_path = anchor.strip_prefix('/').is_some_and(|path| {
+            path.split('/').all(|part| {
+                !matches!(part, "" | "." | ".." | ".reserved" | ".snapshot")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            })
+        });
+        if !valid_path
+            || !pool.starts_with("BP-")
+            || pool.len() <= 3
+            || pool.len() > 256
+            || !pool
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(crate::HdfsError::NamespaceIdentity(
+                "invalid guard configuration",
+            ));
+        }
+        Ok(Some((anchor, pool)))
     }
 
     pub(crate) fn data_transfer_protection_enabled(&self) -> bool {

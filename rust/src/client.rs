@@ -456,6 +456,11 @@ impl Client {
             url.clone()
         };
 
+        if config.namespace_guard()?.is_some() && url.scheme() != "hdfs" {
+            return Err(HdfsError::NamespaceIdentity(
+                "a direct HDFS namespace is required",
+            ));
+        }
         let config = Arc::new(config);
 
         let rt_holder = RuntimeHolder::new(rt);

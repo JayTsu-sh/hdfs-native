@@ -182,6 +182,13 @@ impl NameServiceProxy {
         let host = nameservice.host_str().ok_or(HdfsError::InvalidArgument(
             "No host for name service".to_string(),
         ))?;
+        if config.namespace_guard()?.is_some()
+            && config.get_proxy_for_nameservice(host).is_some_and(|provider| {
+                provider != "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider"
+            })
+        {
+            return Err(HdfsError::NamespaceIdentity("unsupported failover proxy provider"));
+        }
 
         let (context_enabled, find_observer) = match config.get_proxy_for_nameservice(host) {
             Some("org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider") => {

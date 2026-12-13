@@ -32,6 +32,66 @@ use crate::{HdfsError, Result};
 const PROTOCOL: &str = "org.apache.hadoop.hdfs.protocol.ClientProtocol";
 const DATA_TRANSFER_VERSION: u16 = 28;
 const MAX_PACKET_HEADER_SIZE: usize = 33;
+const NAMESPACE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn verify_namespace_blocks(
+    response: hdfs::GetBlockLocationsResponseProto,
+    pool_id: &str,
+) -> Result<()> {
+    let locations = response
+        .locations
+        .filter(|locations| {
+            locations.file_length > 0
+                && !locations.under_construction
+                && !locations.blocks.is_empty()
+        })
+        .ok_or(HdfsError::NamespaceIdentity(
+            "identity file has no finalized blocks",
+        ))?;
+    if locations
+        .blocks
+        .iter()
+        .any(|block| block.b.pool_id != pool_id)
+    {
+        return Err(HdfsError::NamespaceIdentity("block pool ID differs"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod namespace_identity_tests {
+    use super::*;
+
+    fn response(pool_id: &str) -> hdfs::GetBlockLocationsResponseProto {
+        hdfs::GetBlockLocationsResponseProto {
+            locations: Some(hdfs::LocatedBlocksProto {
+                file_length: 1,
+                blocks: vec![hdfs::LocatedBlockProto {
+                    b: hdfs::ExtendedBlockProto {
+                        pool_id: pool_id.to_owned(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                is_last_block_complete: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn namespace_identity_requires_a_readable_block_from_the_expected_pool() {
+        assert!(verify_namespace_blocks(response("BP-lab"), "BP-lab").is_ok());
+        assert!(matches!(
+            verify_namespace_blocks(response("BP-other"), "BP-lab"),
+            Err(HdfsError::NamespaceIdentity(_))
+        ));
+        assert!(matches!(
+            verify_namespace_blocks(Default::default(), "BP-lab"),
+            Err(HdfsError::NamespaceIdentity(_))
+        ));
+    }
+}
 const DATANODE_CACHE_EXPIRY: TimeDelta = TimeDelta::seconds(3);
 
 const CRC32: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_ISO_HDLC);
@@ -143,11 +203,17 @@ impl RpcConnection {
         config: &Configuration,
         handle: &Handle,
     ) -> Result<Self> {
+        let guard = config.namespace_guard()?;
         let client_id = Uuid::new_v4().to_bytes_le().to_vec();
         let next_call_id = AtomicI32::new(0);
         let call_map = Arc::new(Mutex::new(Some(HashMap::new())));
 
-        let mut stream = connect(url, handle).await?;
+        let mut stream = connect(url, handle).await.map_err(|error| match &error {
+            HdfsError::IOError(error) if guard.is_some() && error.kind() == ErrorKind::NotFound => {
+                HdfsError::NamespaceIdentity("NameNode connection unavailable")
+            }
+            _ => error,
+        })?;
         stream.write_all("hrpc".as_bytes()).await?;
         // Current version
         stream.write_all(&[9u8]).await?;
@@ -190,7 +256,51 @@ impl RpcConnection {
         let listener = conn.start_listener(reader, handle)?;
         conn.listener = Some(listener);
 
+        // A checked connection is published to the proxy only after proof. Every reconnect
+        // runs this check before the proxy can enqueue work on the new socket.
+        if let Some((anchor, pool)) = guard
+            && let Err(error) = conn.verify_namespace(anchor, pool).await
+        {
+            if let Some(listener) = &conn.listener {
+                listener.abort();
+            }
+            return Err(error);
+        }
         Ok(conn)
+    }
+
+    async fn verify_namespace(&self, anchor: &str, pool: &str) -> Result<()> {
+        let request = hdfs::GetBlockLocationsRequestProto {
+            src: anchor.to_owned(),
+            offset: 0,
+            length: 1,
+        };
+        let bytes = tokio::time::timeout(NAMESPACE_PROBE_TIMEOUT, async {
+            self.call(
+                "getBlockLocations",
+                &request.encode_length_delimited_to_vec(),
+            )
+            .await?
+            .await
+            .map_err(|_| HdfsError::IOError(ErrorKind::ConnectionAborted.into()))?
+        })
+        .await
+        .map_err(|_| HdfsError::IOError(ErrorKind::TimedOut.into()))?;
+        let bytes = bytes.map_err(|error| match &error {
+            HdfsError::RPCError(class, _) | HdfsError::FatalRPCError(class, _)
+                if matches!(
+                    class.as_str(),
+                    "java.io.FileNotFoundException" | "org.apache.hadoop.fs.PathNotFoundException"
+                ) =>
+            {
+                HdfsError::NamespaceIdentity("identity file does not exist")
+            }
+            _ => error,
+        })?;
+        verify_namespace_blocks(
+            hdfs::GetBlockLocationsResponseProto::decode_length_delimited(bytes)?,
+            pool,
+        )
     }
 
     fn start_sender(

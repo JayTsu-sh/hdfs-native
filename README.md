@@ -114,6 +114,15 @@ The bare `kms` feature supports plaintext `http://` KMS endpoints only; use a TL
 
 ## Supported HDFS Settings
 
+For cleanup in a dedicated Kerberos HDFS namespace, configure both
+`hdfs-native.namespace.anchor` and `hdfs-native.namespace.block-pool-id`.
+The anchor is an administrator-owned, nonempty, finalized file outside the
+cleanup scope. Record the expected block pool ID through a trusted management
+path. The client checks the anchor's block locations on each physical NameNode
+connection before the connection can execute any application RPC. A
+reconnection or failover must pass the same check. This setting supports
+direct `hdfs` connections and the configured HA failover provider.
+
 The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xml` in the directories `$HADOOP_CONF_DIR` or if that doesn't exist, `$HADOOP_HOME/etc/hadoop`. Passing configs in run time is supported as well via `client::ClientBuilder`. Currently the supported configs that are used are:
 
 - `fs.defaultFS` - Client::default() support

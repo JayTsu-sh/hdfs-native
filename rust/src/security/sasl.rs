@@ -79,6 +79,7 @@ pub(crate) async fn negotiate_sasl_session(
     let mut reader = SaslReader::new(reader);
     let mut writer = SaslWriter::new(writer);
 
+    let kerberos_required = config.namespace_guard()?.is_some();
     if !config.security_enabled() {
         return Ok((User::get_simple_user(effective_user), reader, writer));
     }
@@ -103,6 +104,7 @@ pub(crate) async fn negotiate_sasl_session(
                     service,
                     effective_user.clone(),
                     auth.clone(),
+                    kerberos_required,
                 )?;
                 session = selected_session;
 
@@ -164,6 +166,9 @@ pub(crate) async fn negotiate_sasl_session(
         }
     }
 
+    if kerberos_required && session.is_none() {
+        return Err(HdfsError::NoSASLMechanism);
+    }
     let user_info = if let Some(session) = session.as_ref() {
         session.get_user_info()?
     } else {
@@ -188,6 +193,7 @@ fn select_method(
     service: &str,
     effective_user: Option<String>,
     client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
+    kerberos_required: bool,
 ) -> Result<(SaslAuth, Option<Box<dyn SaslSession>>)> {
     let user = User::get();
     for auth in auths.iter() {
@@ -195,7 +201,7 @@ fn select_method(
             AuthMethod::parse(&auth.method),
             user.get_token(HDFS_DELEGATION_TOKEN, service),
         ) {
-            (Some(AuthMethod::Simple), _) => {
+            (Some(AuthMethod::Simple), _) if !kerberos_required => {
                 return Ok((auth.clone(), None));
             }
             (Some(AuthMethod::Kerberos), _) => {
@@ -207,7 +213,9 @@ fn select_method(
                 )?;
                 return Ok((auth.clone(), Some(Box::new(session))));
             }
-            (Some(AuthMethod::Token), Some(token)) if client_auth.is_none() => {
+            (Some(AuthMethod::Token), Some(token))
+                if !kerberos_required && client_auth.is_none() =>
+            {
                 let session = DigestSaslSession::from_token(
                     auth.protocol().to_string(),
                     auth.server_id().to_string(),

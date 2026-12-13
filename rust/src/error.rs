@@ -23,6 +23,8 @@ pub enum HdfsError {
     OperationFailed(String),
     #[error("file not found: {0}")]
     FileNotFound(String),
+    #[error("HDFS namespace identity could not be verified: {0}")]
+    NamespaceIdentity(&'static str),
     #[error("blocks not found for {0}")]
     BlocksNotFound(String),
     #[error("path is a directory: {0}")]
